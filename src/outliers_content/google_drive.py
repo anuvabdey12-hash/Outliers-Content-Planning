@@ -45,10 +45,26 @@ class DriveUpload:
 
 
 def oauth_paths() -> tuple[Path, Path]:
-    return (
+    credentials_path, token_path = (
         Path(os.getenv("GOOGLE_OAUTH_CREDENTIALS_PATH", "data/credentials.json")).expanduser(),
         Path(os.getenv("GOOGLE_OAUTH_TOKEN_PATH", "data/token.json")).expanduser(),
     )
+    for path, env_name in (
+        (credentials_path, "GOOGLE_OAUTH_CREDENTIALS_JSON"),
+        (token_path, "GOOGLE_OAUTH_TOKEN_JSON"),
+    ):
+        json_text = os.getenv(env_name)
+        if json_text and not path.exists():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json_text, encoding="utf-8")
+                try:
+                    path.chmod(0o600)
+                except OSError:
+                    pass
+            except OSError as exc:
+                raise DriveError(f"Could not write Google OAuth data from {env_name} to {path}: {exc}") from exc
+    return credentials_path, token_path
 
 
 def save_credentials(credentials: Credentials, token_path: Path) -> None:
