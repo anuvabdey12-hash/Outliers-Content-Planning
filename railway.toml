@@ -1,6 +1,6 @@
 [build]
-buildCommand = "python -m pip install --upgrade pip && python -m pip install -r requirements.txt -e ."
+buildCommand = "python -m venv .venv && .venv/bin/python -m pip install --upgrade pip && .venv/bin/python -m pip install -r requirements.txt -e ."
 
 [deploy]
-startCommand = "PYTHONPATH=src python -m outliers_content telegram"
+startCommand = "PYTHONPATH=src .venv/bin/python -m outliers_content telegram"
 restartPolicyType = "ON_FAILURE"

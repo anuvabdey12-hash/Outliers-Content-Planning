@@ -1,1 +1,1 @@
-worker: PYTHONPATH=src python -m outliers_content telegram
+worker: PYTHONPATH=src .venv/bin/python -m outliers_content telegram
