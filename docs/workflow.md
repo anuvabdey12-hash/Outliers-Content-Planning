@@ -27,6 +27,12 @@ An agent may advance an item only when its required inputs and outputs are prese
 
 ## Telegram decisions
 
+### Forum topic routing
+
+- **RAW DUMP** keeps its existing intake and QC behavior unchanged.
+- **Review Collaterals** is manual-only for incoming messages and media. The bot drops inbound updates from this topic without starting a filing or text-input flow. Existing QC cards sent there from the RAW DUMP workflow continue to work.
+- **Final Dispatch** uses `TELEGRAM_FINAL_DISPATCH_THREAD_ID`. A final/edited media drop opens the Drive destination, year, and event picker, then files the assets under that event's `Edited` folder and creates or updates the linked Notion task. Include the existing `CNT-...` content ID in the caption or replied-to message to attach it to an existing content item; otherwise the bot generates a new ID.
+
 Send an approval card containing the content ID, channels, preview, asset links, and buttons for **Approve**, **Request changes**, and **Hold**. Bind every callback to the content ID and draft revision. Record who acted and when. Reject stale callbacks and show the current status instead.
 
 For a change request, collect a clear note, assign the creator, and set `revision_due_at`. Send reminders twice daily in the configured team timezone (default proposal: Asia/Kolkata), during team-defined morning and evening windows. Do not send reminders for approved, cancelled, blocked, or already-updated revisions. Persist the last reminder time to prevent duplicate messages after restarts.

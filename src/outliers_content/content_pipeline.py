@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from .google_drive import DriveError, GoogleDriveManager, download_telegram_file
 from .models import Status, utc_now
 from .notion import NotionClient, NotionError
+from .service import WorkflowError
 from .storage import SQLiteStore
 
 CONTENT_TYPES = ("Poster", "Reel", "After movie", "Carousel", "Other")
@@ -160,52 +161,61 @@ class ContentPipeline:
         self._save(session_id, session)
         self._show_root_folders(session_id, session)
 
-    def begin_review(
-        self, message: dict[str, Any], update_id: int, album_messages: list[dict[str, Any]] | None = None,
+    def begin_final_dispatch(
+        self, message: dict[str, Any], update_id: int,
+        album_messages: list[dict[str, Any]] | None = None,
     ) -> None:
         source = self._source(message)
         session_id = self._session_id(source["chat_id"], source["message_id"])
         with self._session_lock(session_id):
-            self._begin_review_locked(message, update_id, album_messages)
-
-    def _begin_review_locked(
-        self, message: dict[str, Any], update_id: int, album_messages: list[dict[str, Any]] | None = None,
-    ) -> None:
-        source = self._source(message)
-        media_items = self._media_items(album_messages or [message])
-        media = media_items[0] if media_items else None
-        if not media:
-            return
-        session_id = self._session_id(source["chat_id"], source["message_id"])
-        if self.store.get_workflow_session(session_id):
-            return
-        session = {
-            "kind": "edited_review", "phase": "root_folders", "destination": "edited",
-            "source": source, "media": media, "media_items": media_items,
-            "caption": (message.get("caption") or "").strip(), "title": media.get("file_name") or "Edited media",
-            "owner_user_id": source["user_id"], "status": "active",
-            "update_id": update_id,
-        }
-        reply_text = (message.get("reply_to_message") or {}).get("text", "")
-        batch_match = re.search(r"\bOUT-\d{4,}\b", f"{session['caption']}\n{reply_text}", flags=re.IGNORECASE)
-        if batch_match and (batch := self.store.get_batch(batch_match.group(0))):
-            session["batch_id"] = batch["batch_id"]
-            if batch.get("notion_page_id"):
-                session["notion_page_id"] = batch["notion_page_id"]
-                session["notion_page_url"] = batch.get("notion_page_url", "")
-        self._save(session_id, session)
-        sent = self._send_flow_card(
-            session, f"{self._breadcrumb(session)}\n⏳ Loading Drive folders...",
-            {"inline_keyboard": []},
-        )
-        session["dialog_message_id"] = int(sent["message_id"])
-        self._save(session_id, session)
-        try:
+            if self.store.get_workflow_session(session_id):
+                return
+            messages = album_messages or [message]
+            media_items = self._media_items(messages)
+            if not media_items:
+                return
+            caption = "\n".join(
+                str(item.get("caption") or item.get("text") or "").strip()
+                for item in messages if (item.get("caption") or item.get("text"))
+            )
+            replied_text = str((message.get("reply_to_message") or {}).get("text", ""))
+            content_match = re.search(r"\bCNT-[a-z0-9][a-z0-9-]*\b", f"{caption}\n{replied_text}", re.IGNORECASE)
+            content_id = content_match.group(0) if content_match else None
+            submitter = f"telegram:{source['user_id']}"
+            if content_id:
+                try:
+                    item = self.bot.service.get(content_id)
+                except WorkflowError as exc:
+                    self.bot.send_message(
+                        source["chat_id"], f"Could not find {content_id}: {exc}",
+                        message_thread_id=source.get("thread_id"),
+                        reply_to_message_id=source["message_id"],
+                    )
+                    return
+            else:
+                title = caption or media_items[0].get("file_name") or "Final dispatch media"
+                title = re.sub(r"\bCNT-[a-z0-9][a-z0-9-]*\b", "", title, flags=re.IGNORECASE).strip() or "Final dispatch media"
+                item = self.bot.service.create(
+                    title[:90], "telegram_final_dispatch", submitter,
+                    idempotency_key=f"final-dispatch:{source['chat_id']}:{source['message_id']}",
+                    status=Status.APPROVED, approver="manual final review", approved_at=utc_now(),
+                    source_metadata={"telegram_final_dispatch": source}, brief=caption or None,
+                )
+                content_id = item.content_id
+            session: dict[str, Any] = {
+                "kind": "final_dispatch", "phase": "loading_events", "destination": "edited",
+                "source": source, "media": media_items[0], "media_items": media_items,
+                "caption": caption, "title": item.title, "content_id": content_id,
+                "owner_user_id": source["user_id"], "status": "active", "update_id": update_id,
+            }
+            self._save(session_id, session)
+            sent = self._send_flow_card(
+                session, f"{self._breadcrumb(session)}\n⏳ Loading Drive folders...",
+                {"inline_keyboard": []},
+            )
+            session["dialog_message_id"] = int(sent["message_id"])
+            self._save(session_id, session)
             self._show_root_folders(session_id, session)
-        except DriveError as exc:
-            self._edit_or_send(session, f"{self._breadcrumb(session)}\n⚠️ Could not load Drive folders: {exc}", {
-                "inline_keyboard": [[{"text": "🔄 Retry", "callback_data": f"wf:loadyears:{session_id}"}], self._nav_row(session_id)],
-            })
 
     def handle_new_message(self, message: dict[str, Any], update_id: int) -> bool:
         chat_id = int(message.get("chat", {}).get("id", 0))
@@ -238,13 +248,6 @@ class ContentPipeline:
                     reply_to_message_id=int(message["message_id"]),
                 )
             return True
-        if chat_id == self.bot.config.admin_chat_id and thread_id == self.bot.config.admin_thread_id:
-            if self._media(message):
-                try:
-                    self.begin_review(message, update_id)
-                except (DriveError, NotionError, PipelineError) as exc:
-                    self.bot.send_message(chat_id, f"Could not start review filing: {exc}")
-                return True
         return False
 
     def has_active_text_prompt(self, message: dict[str, Any]) -> bool:
@@ -634,6 +637,10 @@ class ContentPipeline:
             session["phase"] = "finalizing"
             self._save(session_id, session)
             self._finalize_approval(session_id, session)
+        elif action == "retrydispatch":
+            if session.get("kind") != "final_dispatch" or session.get("phase") != "final_dispatch_error":
+                raise PipelineError("This Final Dispatch filing is not awaiting retry")
+            self._finalize_final_dispatch(session_id, session)
         else:
             raise PipelineError("Unknown filing action")
 
@@ -664,6 +671,8 @@ class ContentPipeline:
         breadcrumb = f"📍 {session.get('year_name') or '?'} › {session.get('event_name') or '?'} › {bucket}"
         if session.get("batch_id"):
             breadcrumb = f"🆔 Batch: {session['batch_id']}\n" + breadcrumb
+        if session.get("kind") == "final_dispatch" and session.get("content_id"):
+            breadcrumb = f"🆔 Content: {session['content_id']}\n" + breadcrumb
         count = len(session.get("media_items", []))
         return f"{breadcrumb}\n📦 {count} files" if count > 1 else breadcrumb
 
@@ -735,7 +744,7 @@ class ContentPipeline:
         self._save(session_id, session)
         visible = folders[page * page_size:(page + 1) * page_size]
         rows: list[list[dict[str, str]]] = []
-        if level == "root" and page == 0:
+        if level == "root" and page == 0 and session.get("kind") != "final_dispatch":
             for index, destination in enumerate(self.store.recent_destinations(int(session["owner_user_id"]))):
                 bucket_name = "Edited" if destination.get("bucket") == "edited" else "Raw"
                 label = f"⚡ {destination.get('year_name', '?')} › {destination.get('event_name', '?')} › {bucket_name}"
@@ -857,9 +866,24 @@ class ContentPipeline:
             "event_id": folder_id, "event_name": name,
         })
         self._save(session_id, session)
+        if session.get("kind") == "final_dispatch":
+            session["destination"] = "edited"
+            self._show_progress(session_id, session, "⏳ Opening the event's Edited folder...")
+            bucket = self.drive.ensure_bucket_folder(folder_id, "edited")
+            session.update({"edited_folder_id": bucket.id, "edited_folder_link": bucket.web_view_link})
+            self._save(session_id, session)
+            self._finalize_final_dispatch(session_id, session)
+            return
         self._show_buckets(session_id, session)
 
     def _select_bucket(self, session_id: str, session: dict[str, Any]) -> None:
+        if session.get("kind") == "final_dispatch":
+            session["destination"] = "edited"
+            bucket = self.drive.ensure_bucket_folder(session["event_id"], "edited")
+            session.update({"edited_folder_id": bucket.id, "edited_folder_link": bucket.web_view_link})
+            self._save(session_id, session)
+            self._finalize_final_dispatch(session_id, session)
+            return
         destination = {
             "year_id": session["year_id"], "year_name": session["year_name"],
             "event_id": session["event_id"], "event_name": session["event_name"],
@@ -1102,7 +1126,8 @@ class ContentPipeline:
         existing_page_id = session.get("notion_page_id")
         if existing_page_id:
             page = self.notion.link_upload_to_task(
-                existing_page_id, session.get("batch_id"), session.get("drive_link", ""), status_intent,
+                existing_page_id, session.get("batch_id"), session.get("drive_link", ""),
+                status_intent, content_id=session.get("content_id"),
             )
             session["notion_page_id"] = page["id"]
             session["notion_page_url"] = page.get("url", "")
@@ -1202,7 +1227,7 @@ class ContentPipeline:
             self._show_progress(session_id, session, "⏳ Linking this upload to the existing Notion task...")
             page = self.notion.link_upload_to_task(
                 ids[index], session.get("batch_id"), session.get("drive_link", ""),
-                session.get("notion_match_status_intent", "in_progress"),
+                session.get("notion_match_status_intent", "in_progress"), content_id=session.get("content_id"),
             )
         else:
             raise PipelineError("Unknown Notion match action")
@@ -1221,6 +1246,12 @@ class ContentPipeline:
         session["notion_page_id"] = page["id"]
         session["notion_page_url"] = page.get("url", "")
         session["notion_missing_fields"] = missing
+        if session.get("kind") == "final_dispatch":
+            item = self.bot.service.get(session["content_id"])
+            item.source_metadata = item.source_metadata or {}
+            item.source_metadata["notion"] = {"page_id": page["id"], "url": page.get("url", "")}
+            item.updated_at = utc_now()
+            self.store.save(item)
         session["phase"] = "notion_missing" if missing else "done"
         session["status"] = "active" if missing else "completed"
         self._save(session_id, session)
@@ -1594,6 +1625,103 @@ class ContentPipeline:
             self._finalize_approval(session_id, session)
         else:
             raise PipelineError("Unknown QC action")
+
+    def _finalize_final_dispatch(self, session_id: str, session: dict[str, Any]) -> None:
+        temp_path: Path | None = None
+        try:
+            self._show_progress(session_id, session, "⏳ Uploading final files to the event's Edited folder...")
+            bucket = self.drive.ensure_bucket_folder(session["event_id"], "edited")
+            uploads = []
+            media_items = session.get("media_items") or [session["media"]]
+            for index, media in enumerate(media_items):
+                temp_path, downloaded_name = download_telegram_file(self.bot.config.token, media["file_id"])
+                file_name = self._drive_file_name(session, media, downloaded_name, index)
+                uploaded = self.drive.upload_file(
+                    temp_path, bucket.id, file_name=file_name,
+                    mime_type=media.get("mime_type"),
+                    idempotency_key=f"final-dispatch-{session_id}-{index}",
+                    content_id=session["content_id"],
+                )
+                uploads.append(uploaded)
+                session.update({
+                    "drive_file_ids": [file.id for file in uploads],
+                    "drive_links": [file.web_view_link for file in uploads],
+                    "drive_link": uploads[0].web_view_link,
+                    "drive_parent_id": bucket.id,
+                    "edited_folder_id": bucket.id,
+                    "edited_folder_link": bucket.web_view_link,
+                })
+                self._save(session_id, session)
+                temp_path.unlink(missing_ok=True)
+                temp_path = None
+
+            links = [file.web_view_link for file in uploads]
+            item = self.bot.service.get(session["content_id"])
+            item.asset_links = list(dict.fromkeys((item.asset_links or []) + links))
+            item.source_metadata = item.source_metadata or {}
+            item.source_metadata["final_dispatch"] = {
+                "chat_id": session["source"]["chat_id"],
+                "thread_id": session["source"].get("thread_id"),
+                "message_id": session["source"]["message_id"],
+                "event_name": session.get("event_name"),
+                "drive_file_ids": session.get("drive_file_ids", []),
+            }
+            item.updated_at = utc_now()
+            self.store.save(item)
+
+            file_label = uploads[0].name if uploads else session.get("title", "Final files")
+            task_name = f"{session['event_name']} - [{session['content_id']}] {file_label}"
+            existing_page = self.notion.get_task_by_marker(session["content_id"])
+            if existing_page:
+                session["notion_page_id"] = existing_page["id"]
+                session["task_name"] = self.notion.page_text(existing_page, "Task") or task_name
+            else:
+                session["task_name"] = task_name
+            notes = f"[{session['content_id']}]"
+            if session.get("caption"):
+                notes = f"{notes}\n{session['caption']}"
+            if len(uploads) > 1:
+                notes += "\nAdditional assets:\n" + "\n".join(links[1:])
+            values = {
+                "URL": links[0] if links else bucket.web_view_link,
+                "Raw data received": True,
+                "Status": "Done",
+                "Notes": notes,
+            }
+            session["notion_pending_values"] = values
+            session["phase"] = "final_dispatch_notion"
+            self._save(session_id, session)
+            page = self._sync_or_offer_notion_match(
+                session_id, session, session["task_name"], values, "done",
+            )
+            session.pop("notion_warning", None)
+            if session.get("notion_match_pending"):
+                session["phase"] = "notion_match"
+                session["status"] = "active"
+                self._save(session_id, session)
+                self._show_notion_match_card(session_id, session)
+            elif page:
+                self._show_notion_completion(session_id, session, page)
+            else:
+                self._show_drive_result(session_id, session)
+        except Exception as exc:
+            if session.get("drive_file_ids"):
+                session["notion_warning"] = str(exc)
+                self._save(session_id, session)
+                self._show_drive_result(session_id, session)
+            else:
+                session["phase"] = "final_dispatch_error"
+                session["last_error"] = str(exc)
+                self._save(session_id, session)
+                self._edit_session_card(session, f"{self._breadcrumb(session)}\n⚠️ Final Dispatch filing failed: {exc}", {
+                    "inline_keyboard": [[{"text": "🔄 Retry filing", "callback_data": f"wf:retrydispatch:{session_id}"}]],
+                })
+        finally:
+            if temp_path:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _finalize_raw(self, session_id: str, session: dict[str, Any]) -> None:
         temp_path: Path | None = None

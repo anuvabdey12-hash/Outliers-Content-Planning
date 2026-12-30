@@ -326,7 +326,10 @@ class NotionClient:
             cursor = response.get("next_cursor")
 
     def get_task(self, batch_id: str) -> dict[str, Any] | None:
-        marker = f"[{batch_id.upper()}]"
+        return self.get_task_by_marker(batch_id)
+
+    def get_task_by_marker(self, identifier: str) -> dict[str, Any] | None:
+        marker = f"[{identifier.upper()}]"
         if "Notes" in self.schema and self.schema["Notes"].get("type") == "rich_text":
             pages = self._query_pages({"property": "Notes", "rich_text": {"contains": marker}})
             for page in pages:
@@ -375,10 +378,12 @@ class NotionClient:
     def link_upload_to_task(
         self, page_id: str, batch_id: str | None, drive_url: str,
         status_intent: str = "in_progress", raw_received: bool = True,
+        content_id: str | None = None,
     ) -> dict[str, Any]:
         page = self.get_page(page_id)
         values: dict[str, Any] = {"URL": drive_url, "Raw data received": raw_received, "Status": status_intent}
-        marker = f"[{batch_id.upper()}]" if batch_id else ""
+        marker_value = batch_id or content_id
+        marker = f"[{marker_value.upper()}]" if marker_value else ""
         if marker and self.schema.get("Notes", {}).get("type") == "rich_text":
             notes = self.page_text(page, "Notes").strip()
             if marker.casefold() not in notes.casefold():

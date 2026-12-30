@@ -38,6 +38,7 @@ class TelegramConfig:
     intake_chat_ids: frozenset[int]
     intake_thread_ids: frozenset[int]
     admin_thread_id: int | None
+    final_dispatch_thread_id: int | None
     database_path: str
 
     @classmethod
@@ -49,6 +50,7 @@ class TelegramConfig:
         intake_ids = os.getenv("TELEGRAM_INTAKE_CHAT_IDS", "").strip()
         intake_thread_ids = os.getenv("TELEGRAM_INTAKE_THREAD_IDS", "").strip()
         admin_thread_id = os.getenv("TELEGRAM_ADMIN_THREAD_ID", "").strip()
+        final_dispatch_thread_id = os.getenv("TELEGRAM_FINAL_DISPATCH_THREAD_ID", "").strip()
         if not token or not admin_chat or not admin_ids:
             raise TelegramError(
                 "Set TELEGRAM_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID, and TELEGRAM_ADMIN_IDS; "
@@ -62,6 +64,7 @@ class TelegramConfig:
             )
             parsed_admin_chat = int(admin_chat)
             parsed_admin_thread = int(admin_thread_id) if admin_thread_id else None
+            parsed_final_dispatch_thread = int(final_dispatch_thread_id) if final_dispatch_thread_id else None
         except ValueError as exc:
             raise TelegramError("Telegram chat and user IDs must be integers, comma-separated where needed") from exc
         if not parsed_admin_ids:
@@ -82,6 +85,7 @@ class TelegramConfig:
             intake_chat_ids=parsed_intake_ids,
             intake_thread_ids=parsed_intake_thread_ids,
             admin_thread_id=parsed_admin_thread,
+            final_dispatch_thread_id=parsed_final_dispatch_thread,
             database_path=database_path or os.getenv("OUTLIERS_DB_PATH", "data/outliers.db"),
         )
 
@@ -189,11 +193,10 @@ class TelegramBot:
             chat_id = int(message.get("chat", {}).get("id", 0))
             thread_id = message.get("message_thread_id")
             thread_id = int(thread_id) if thread_id is not None else None
-            is_admin_review_location = (
-                chat_id == self.config.admin_chat_id
-                and self.config.admin_thread_id is not None
-                and thread_id == self.config.admin_thread_id
-            )
+            # Review Collaterals is deliberately manual-only. Drop every inbound
+            # update before prompt lookup or album buffering.
+            if self.is_review_location(chat_id, thread_id):
+                return
             reply = message.get("reply_to_message") or {}
             has_pending_text = self.pipeline.has_active_text_prompt(message) or bool(
                 self.store.find_pending_revision(
@@ -201,7 +204,8 @@ class TelegramBot:
                     int(reply.get("message_id", 0)) or None,
                 )
             )
-            if group_id and not has_pending_text and (self.is_intake_location(chat_id, thread_id) or is_admin_review_location):
+            is_final_dispatch = self.is_final_dispatch_location(chat_id, thread_id)
+            if group_id and not has_pending_text and (self.is_intake_location(chat_id, thread_id) or is_final_dispatch):
                 key = (chat_id, str(group_id))
                 album = self.album_buffers.setdefault(key, {"messages": [], "last_seen": time.monotonic(), "update_id": int(update["update_id"])})
                 if all(int(existing["message_id"]) != int(message["message_id"]) for existing in album["messages"]):
@@ -231,14 +235,10 @@ class TelegramBot:
         first = messages[0]
         first_thread = first.get("message_thread_id")
         try:
-            if (
-                int(first["chat"]["id"]) == self.config.admin_chat_id
-                and self.config.admin_thread_id is not None
-                and first_thread == self.config.admin_thread_id
-            ):
-                self.pipeline.begin_review(first, update_id, album_messages=messages)
-            else:
+            if self.is_intake_location(int(first["chat"]["id"]), first_thread):
                 self.pipeline.begin_intake(first, update_id, album_messages=messages)
+            elif self.is_final_dispatch_location(int(first["chat"]["id"]), first_thread):
+                self.pipeline.begin_final_dispatch(first, update_id, album_messages=messages)
         except (TelegramError, DriveError, NotionError) as exc:
             self.send_message(
                 int(first["chat"]["id"]), f"Could not start filing: {exc}",
@@ -255,6 +255,8 @@ class TelegramBot:
         chat_id = int(chat.get("id", 0))
         thread_id = message.get("message_thread_id")
         thread_id = int(thread_id) if thread_id is not None else None
+        if self.is_review_location(chat_id, thread_id):
+            return
         text = (message.get("text") or message.get("caption") or "").strip()
 
         reply = message.get("reply_to_message") or {}
@@ -344,7 +346,7 @@ class TelegramBot:
             )
             return
         if command == "/help":
-            self.send_message(chat_id, "Send an idea, link, or media in RAW DUMP to create a tracked batch. Use /batch [OUT-XXXX] or /notion [OUT-XXXX|page_id] to view and edit linked rows, and /unposted to review tasks not marked Posted. Use /idea <idea> for a command-based capture (without a batch ID). Admins can use /qc <content_id> to send a QC card.")
+            self.send_message(chat_id, "Send an idea, link, or media in RAW DUMP to create a tracked batch. Send final/edited media in Final Dispatch to file it under an event's Edited folder; include its CNT-... ID in the caption or reply to link existing content. Review Collaterals is manual-only and ignored by the bot. Use /batch [OUT-XXXX] or /notion [OUT-XXXX|page_id] to view and edit linked rows, and /unposted to review tasks not marked Posted. Use /idea <idea> for a command-based capture (without a batch ID). Admins can use /qc <content_id> to send a QC card.")
             return
         if command == "/qc":
             if user_id not in self.config.admin_user_ids:
@@ -368,6 +370,11 @@ class TelegramBot:
         # grouped before they reach this handler).
         if is_intake_location and self.pipeline._media(message):
             self.pipeline.handle_new_message(message, update_id)
+            return
+
+        if self.is_final_dispatch_location(chat_id, thread_id):
+            if self.pipeline._media(message):
+                self.pipeline.begin_final_dispatch(message, update_id)
             return
 
         # The intake and admin topics may share a supergroup. Route intake
@@ -887,6 +894,21 @@ class TelegramBot:
         ):
             return False
         return not self.config.intake_thread_ids or thread_id in self.config.intake_thread_ids
+
+    def is_review_location(self, chat_id: int, thread_id: int | None) -> bool:
+        return (
+            chat_id == self.config.admin_chat_id
+            and self.config.admin_thread_id is not None
+            and thread_id == self.config.admin_thread_id
+        )
+
+    def is_final_dispatch_location(self, chat_id: int, thread_id: int | None) -> bool:
+        allowed_chats = self.config.intake_chat_ids | frozenset({self.config.admin_chat_id})
+        return (
+            chat_id in allowed_chats
+            and self.config.final_dispatch_thread_id is not None
+            and thread_id == self.config.final_dispatch_thread_id
+        )
 
 
 def run_from_environment(database_path: str | None = None) -> None:

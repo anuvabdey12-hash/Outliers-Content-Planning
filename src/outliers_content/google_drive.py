@@ -301,7 +301,8 @@ class GoogleDriveManager:
 
     def upload_file(
         self, file_path: str | Path, parent_id: str, file_name: str | None = None,
-        mime_type: str | None = None, idempotency_key: str | None = None, batch_id: str | None = None,
+        mime_type: str | None = None, idempotency_key: str | None = None,
+        batch_id: str | None = None, content_id: str | None = None,
     ) -> DriveUpload:
         path = Path(file_path)
         if not path.is_file():
@@ -317,6 +318,8 @@ class GoogleDriveManager:
             metadata["appProperties"] = {"outliersKey": idempotency_key}
         if batch_id:
             metadata.setdefault("appProperties", {})["batchId"] = batch_id
+        if content_id:
+            metadata.setdefault("appProperties", {})["contentId"] = content_id
         try:
             with self._api_lock:
                 result = self.service.files().create(

@@ -4,7 +4,7 @@
 
 | Service | Role | Needed capability | Current status |
 | --- | --- | --- | --- |
-| Telegram | RAW DUMP filing, media intake, admin QC and revision requests | Bot in intake/admin groups; topic IDs; configured admin IDs | Adapter implemented; live connection not verified |
+| Telegram | RAW DUMP intake, manual Review Collaterals decisions, Final Dispatch Drive/Notion filing | Bot in the supergroup; intake, admin and Final Dispatch topic IDs; configured admin IDs | Adapter implemented; live connection not verified |
 | Notion | Canonical content queue and history | Read/write access to selected database/data source and expected property schema | Adapter implemented; live schema/write not verified |
 | Google Drive | Event folders, Raw Content/Edited folders, Telegram media uploads | Desktop OAuth and access to configured root folder | Adapter implemented; OAuth/account access not verified |
 | Meta Muse | Use approved content and publish/schedule where supported | Confirmed account connectors and a tested, repeatable handoff | Needs account-level verification |
@@ -27,10 +27,12 @@ Use environment variables or a managed secret store for bot tokens and service c
 ## Telegram adapter behavior
 
 - Long polling stores its update offset in SQLite and uses message-level idempotency keys for intake.
-- Intake messages/media are limited to configured forum topics. RAW DUMP defaults to Raw Content and the newest `Mu Sig *` year, then shows live event choices, year/bucket switches, new-event entry, and up to three user-selected recent destinations. Folder listings use a 60-second in-memory cache.
+- RAW DUMP routing and filing remain unchanged. Intake messages/media are limited to configured forum topics; the flow defaults to Raw Content and the newest `Mu Sig *` year, then shows live event choices, year/bucket switches, new-event entry, and up to three user-selected recent destinations. Folder listings use a 60-second in-memory cache.
+- Review Collaterals is manual-only for inbound content: the bot ignores messages and media posted there. Existing RAW DUMP QC cards may still be delivered to the configured admin topic and handled by configured admins.
+- Final Dispatch is enabled with `TELEGRAM_FINAL_DISPATCH_THREAD_ID`. Media drops open the guided root/year/event picker, upload into the event's `Edited` folder, and create or update the Notion task. Include the associated `CNT-...` ID in the caption or a reply to link existing content; otherwise a new content item ID is generated. Album media is filed together.
 - Inline taps are acknowledged before processing; folder, upload, and Notion work replaces the active card with a progress state. Album messages are debounced for about 1.5 seconds and filed together.
 - Filing cards retain Back/Cancel history. Completed uploads can be moved between event folders without re-uploading or sent to Drive trash; moves update the linked Notion URL (or Notes when no URL property exists).
-- Raw Content uploads the media, upserts the Notion task, and posts format suggestions in General. Edited content collects Owner, Content Type, Platforms, and Post Date, then copies the actual media into Review Collaterals.
+- Raw Content uploads the media, upserts the Notion task, and posts format suggestions in General. RAW DUMP's edited-content form and outbound QC handoff remain as-is. Final Dispatch independently files already-reviewed final media into the selected event's `Edited` folder and links it with a `CNT-...` marker in Notion.
 - Edited QC callbacks store distinct admin votes in SQLite. The required count defaults to `min(2, len(TELEGRAM_ADMIN_IDS))` and can be set with `TELEGRAM_REQUIRED_APPROVALS`; once reached, the media is uploaded to the event's Edited folder and the Notion row is upserted after checking its schema.
 - If `NOTION_DATABASE_ID` points at a page containing an inline child database, the Notion adapter discovers the first child database automatically.
 - Drive folder watching, creator reminders, language-model agents, and Muse handoff are not implemented yet.
